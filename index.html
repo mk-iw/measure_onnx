@@ -37,7 +37,7 @@
     <button id="btn-cancel" onclick="toggleHold(false)">キャンセル</button>
     <button id="btn-hold" onclick="toggleHold(true)">ホールド</button>
     <button id="btn-save" onclick="finalizeAndSave()">保存</button>
-    <button id="btn-csv" onclick="exportCSV()">CSV</button>
+    <button id="btn-csv" onclick="exportCSV()">CSV出力</button>
 </div>
 
 <video id="video" style="display:none" playsinline></video>
@@ -45,9 +45,9 @@
 
 <script>
 let cvReady = false;
-// CSV用の保存履歴。既存の計測・検出ロジックには影響させない。
 let savedMeasurements = [];
-try { const r=JSON.parse(localStorage.getItem('fish_measure_records_v2')||'[]'); if(Array.isArray(r)) savedMeasurements=r; } catch(e) {}
+try { const r=JSON.parse(localStorage.getItem('fish_measure_records_v3')||'[]'); if(Array.isArray(r)) savedMeasurements=r; } catch(e) { console.warn(e); }
+let savingImage = false;
 
 function onOpenCvReady() {
     cvReady = true;
@@ -295,7 +295,7 @@ function processArUcoDetection(imageSource) {
         for(let i=0; i<ids.length; i++) {
             for(let j=i+1; j<ids.length; j++) {
                 let dPx = Math.hypot(globalCorners[ids[i]].x - globalCorners[ids[j]].x, globalCorners[ids[i]].y - globalCorners[ids[j]].y);
-                tp += dPx; tm += Math.abs(ids[i]-ids[j]) * 50.0 * printScale;
+                tp += dPx; tm += Math.abs(ids[i]-ids[j]) * 50.0;
             }
         }
         ratio0_9 = tm / tp;
@@ -343,35 +343,52 @@ function isPointInArucoBounds(px, py) {
 }
 
 function warpImageToScale() {
-    isWarped = false;
-    const ids = [40, 41, 43, 42];
-    if (!cvReady || !ids.every(id => globalCorners[id])) return;
-    // 旧版と同じ外側四隅を使用。中心点を使うと斜め撮影で補正領域が縮む。
-    const q = [globalCorners[40].tl, globalCorners[41].tr,
-               globalCorners[43].br, globalCorners[42].bl];
-    const cross = (a,b,c) => (b.x-a.x)*(c.y-a.y)-(b.y-a.y)*(c.x-a.x);
-    const area = Math.abs(q.reduce((v,p,i) => v+p.x*q[(i+1)%4].y-q[(i+1)%4].x*p.y,0))/2;
-    const signs = q.map((p,i)=>cross(p,q[(i+1)%4],q[(i+2)%4]));
-    if (area < 1000 || !signs.every(v=>v>0) && !signs.every(v=>v<0)) {
-        arucoStatusText = '警告: 四隅の配置を確認'; return;
+    if (!cvReady || !globalCorners[40] || !globalCorners[41] || !globalCorners[42] || !globalCorners[43]) {
+        isWarped = false;
+        return;
     }
-    const tw = Math.round(506.0*2.0);
-    const th = Math.round(187.0*2.0);
-    let srcMat, srcCoords, dstCoords, M, dstMat;
+
+    let tl = globalCorners[40], tr = globalCorners[41], br = globalCorners[43], bl = globalCorners[42];
+    
+    let real_w_mm = 506.0;
+    let real_h_mm = 187.0;
+
+    const density = 2.0; 
+    let tw = Math.round(real_w_mm * density);
+    let th = Math.round(real_h_mm * density);
+
+    warpedCanvas.width = tw;
+    warpedCanvas.height = th;
+
     try {
-        warpedCanvas.width=tw; warpedCanvas.height=th;
-        srcMat=cv.imread(lastCapturedFrame);
-        srcCoords=cv.matFromArray(4,1,cv.CV_32FC2,q.flatMap(p=>[p.x,p.y]));
-        dstCoords=cv.matFromArray(4,1,cv.CV_32FC2,[0,0,tw-1,0,tw-1,th-1,0,th-1]);
-        M=cv.getPerspectiveTransform(srcCoords,dstCoords);
-        dstMat=new cv.Mat();
-        cv.warpPerspective(srcMat,dstMat,M,new cv.Size(tw,th));
-        cv.imshow(warpedCanvas,dstMat);
-        isWarped=true;
-        mmRatio=1/2.0;
-        arucoStatusText='ArUco OK (台形補正済)';
-    } catch(e) { console.error('Warp error',e); arucoStatusText='警告: 台形補正失敗'; }
-    finally { for (const m of [srcMat,srcCoords,dstCoords,M,dstMat]) if(m) m.delete(); }
+        let srcMat = cv.imread(lastCapturedFrame);
+        let srcCoords = cv.matFromArray(4, 1, cv.CV_32FC2, [
+            tl.x, tl.y,
+            tr.x, tr.y,
+            br.x, br.y,
+            bl.x, bl.y
+        ]);
+        
+        let dstCoords = cv.matFromArray(4, 1, cv.CV_32FC2, [
+            0, 0, tw, 0, tw, th, 0, th
+        ]);
+        
+        let M = cv.getPerspectiveTransform(srcCoords, dstCoords);
+        let dstMat = new cv.Mat();
+        
+        cv.warpPerspective(srcMat, dstMat, M, new cv.Size(tw, th));
+        cv.imshow(warpedCanvas, dstMat);
+        
+        srcMat.delete(); srcCoords.delete(); dstCoords.delete(); M.delete(); dstMat.delete();
+        
+        isWarped = true;
+        mmRatio = 1.0 / density; 
+        arucoStatusText = `ArUco OK (補正平面)`;
+
+    } catch (e) {
+        console.error("Warp error:", e);
+        isWarped = false;
+    }
 }
 
 function detectArUcoAndCalibrate() {
@@ -759,20 +776,21 @@ function render() {
         const forkPx = Math.hypot(points.p2.x - points.p1.x, points.p2.y - points.p1.y);
         const sizeCm = (forkPx * mmRatio / 10).toFixed(1);
         
-        // 表示枠は写真の描画領域内に収める（黒帯へはみ出させない）。
-        const imageLeft=ox, imageTop=oy, imageW=baseW*scale, imageH=baseH*scale;
-        const fontSize=Math.max(14,Math.min(60,imageH*0.115));
-        ctx.font=`bold ${fontSize}px sans-serif`;
-        const boxW=Math.min(imageW-12,ctx.measureText(sizeCm+' cm').width+24);
-        const boxH=Math.min(imageH-12,fontSize+20);
-        const left=imageLeft+imageW-boxW-8;
-        const top=imageTop+imageH-boxH-8;
-        ctx.fillStyle='white'; ctx.fillRect(left,top,boxW,boxH);
-        ctx.strokeStyle='red'; ctx.lineWidth=Math.max(2,Math.min(5,scale*6));
-        ctx.strokeRect(left,top,boxW,boxH);
-        ctx.fillStyle='black'; ctx.textAlign='center'; ctx.textBaseline='middle';
-        ctx.fillText(sizeCm+' cm',left+boxW/2,top+boxH/2,boxW-8);
-        ctx.textBaseline='alphabetic';
+        // 計測画像内の右下に固定（黒帯に出さない）
+        const imageW = baseW * scale, imageH = baseH * scale;
+        const fontSize = Math.max(12, Math.min(60, imageH * 0.12));
+        ctx.font = `bold ${fontSize}px sans-serif`;
+        const boxW = Math.min(imageW - 12, ctx.measureText(sizeCm + " cm").width + 24);
+        const boxH = Math.min(imageH - 12, fontSize + 20);
+        const boxX = ox + imageW - boxW - 6;
+        const boxY = oy + imageH - boxH - 6;
+        ctx.fillStyle = "white";
+        ctx.fillRect(boxX, boxY, boxW, boxH);
+        ctx.strokeStyle = "red"; ctx.lineWidth = 4;
+        ctx.strokeRect(boxX, boxY, boxW, boxH);
+        ctx.fillStyle = "black"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+        ctx.fillText(sizeCm + " cm", boxX + boxW / 2, boxY + boxH / 2, boxW - 8);
+        ctx.textBaseline = "alphabetic";
     }
 
     const marginL = 50; 
@@ -814,50 +832,66 @@ function drawStyledText(t, x, y, s) {
     ctx.strokeText(t, x, y); ctx.fillStyle = "black"; ctx.fillText(t, x, y);
 }
 
-function canvasBlob(source) {
-    return new Promise((resolve,reject)=>source.toBlob(b=>b?resolve(b):reject(new Error('画像変換失敗')),'image/png'));
+function getMeasurement() {
+    if (!isHolding || !(mmRatio > 0)) return null;
+    const cm = Math.hypot(points.p2.x-points.p1.x, points.p2.y-points.p1.y) * mmRatio / 10;
+    return Number.isFinite(cm) ? +cm.toFixed(1) : null;
 }
-async function saveFile(blob,filename) {
-    const file=new File([blob],filename,{type:blob.type||'application/octet-stream'});
-    // iOS Safari: 共有シートから「画像を保存」または「ファイルに保存」を選択。
-    if (navigator.share && navigator.canShare && navigator.canShare({files:[file]})) {
-        await navigator.share({files:[file],title:filename});
-        return;
-    }
+function recordMeasurement(filename) {
+    const cm=getMeasurement();
+    if (cm===null) return false;
+    const record={date:new Date().toLocaleString('ja-JP'),tank:tankId,no:currentNo,cm,
+        corrected:isWarped?'台形補正':'未補正',image:filename};
+    savedMeasurements.push(record);
+    try { localStorage.setItem('fish_measure_records_v3',JSON.stringify(savedMeasurements)); }
+    catch(e) { console.warn('履歴の永続保存不可',e); }
+    return true;
+}
+function downloadBlob(blob,filename) {
     const url=URL.createObjectURL(blob);
     const a=document.createElement('a'); a.href=url; a.download=filename;
     document.body.appendChild(a); a.click(); a.remove();
     setTimeout(()=>URL.revokeObjectURL(url),60000);
 }
+function canvasToBlob() {
+    return new Promise((resolve,reject)=>canvas.toBlob(b=>b?resolve(b):reject(new Error('画像変換失敗')),'image/png'));
+}
 async function finalizeAndSave() {
-    if (!isHolding || saveBusy) return;
-    const cm=mmRatio>0 ? +(Math.hypot(points.p2.x-points.p1.x,points.p2.y-points.p1.y)*mmRatio/10).toFixed(1) : null;
-    if (cm===null) { alert('測定値が確定していません。ArUcoと魚体検出を確認してください。'); return; }
-    saveBusy=true;
-    const btn=document.getElementById('btn-save'); btn.disabled=true;
+    if (savingImage || !isHolding) return;
     const filename=`水槽${tankId}_No${String(currentNo).padStart(3,'0')}.png`;
+    if (getMeasurement()===null) { alert('計測値を確認してください。'); return; }
+    savingImage=true;
+    const btn=document.getElementById('btn-save'); btn.disabled=true;
     try {
-        // タッチ操作中の拡大鏡を消し、最新の描画を保存。
-        activePoint=null; render();
-        const blob=await canvasBlob(canvas);
-        await saveFile(blob,filename);
-        savedMeasurements.push({date:new Date().toLocaleString('ja-JP'),tank:tankId,no:currentNo,cm,
-            corrected:isWarped?'台形補正':'未補正',image:filename});
-        try { localStorage.setItem('fish_measure_records_v2',JSON.stringify(savedMeasurements)); } catch(e) { console.warn(e); }
+        // 記録を画像保存より先に実施。共有キャンセル時にもCSVへ残る。
+        recordMeasurement(filename);
+        activePoint=null;
+        render();
+        const blob=await canvasToBlob();
+        const file=new File([blob],filename,{type:'image/png'});
+        if (navigator.share && navigator.canShare && navigator.canShare({files:[file]})) {
+            try { await navigator.share({files:[file],title:filename}); }
+            catch(e) { if(e.name!=='AbortError') downloadBlob(blob,filename); }
+        } else { downloadBlob(blob,filename); }
         currentNo++; toggleHold(false);
-    } catch(e) {
-        console.error('Save failed',e);
-        if (e.name!=='AbortError') alert('画像保存を完了できませんでした。共有メニューから保存してください。');
-    } finally { saveBusy=false; btn.disabled=false; }
+    } catch(e) { console.error(e); alert('画像保存に失敗しました。CSVの記録は保持しています。'); }
+    finally { savingImage=false; btn.disabled=false; }
 }
 function csvCell(v) { return '"'+String(v??'').replace(/"/g,'""')+'"'; }
-async function exportCSV() {
-    if (!savedMeasurements.length) { alert('保存済みの測定データがありません。'); return; }
-    const rows=[['測定日時','水槽番号','測定No','測定長(cm)','補正状態','画像ファイル名'],
-        ...savedMeasurements.map(r=>[r.date,r.tank,r.no,r.cm,r.corrected,r.image])];
-    const csv='\uFEFF'+rows.map(row=>row.map(csvCell).join(',')).join('\r\n');
-    try { await saveFile(new Blob([csv],{type:'text/csv;charset=utf-8'}),`魚体計測_${new Date().toISOString().slice(0,10)}.csv`); }
-    catch(e) { if(e.name!=='AbortError') alert('CSV出力に失敗しました。'); }
+function exportCSV() {
+    // 保存操作をしていなくても、現在のHOLD結果をCSVへ出せる。
+    const rows=savedMeasurements.slice();
+    const cm=getMeasurement();
+    if (cm!==null) {
+        const exists=rows.some(r=>r.tank==tankId && r.no==currentNo);
+        if (!exists) rows.push({date:new Date().toLocaleString('ja-JP'),tank:tankId,no:currentNo,cm,
+            corrected:isWarped?'台形補正':'未補正',image:''});
+    }
+    if (!rows.length) { alert('計測データがありません。HOLDで測定してから出力してください。'); return; }
+    const lines=[['測定日時','水槽番号','測定No','測定長(cm)','補正状態','画像ファイル名'],
+        ...rows.map(r=>[r.date,r.tank,r.no,r.cm,r.corrected,r.image])];
+    const csv='\uFEFF'+lines.map(row=>row.map(csvCell).join(',')).join('\r\n');
+    downloadBlob(new Blob([csv],{type:'text/csv;charset=utf-8'}),`魚体計測_${new Date().toISOString().slice(0,10)}.csv`);
 }
 
 function initTouchEvents() {
