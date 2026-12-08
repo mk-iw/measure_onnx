@@ -46,8 +46,16 @@
 <script>
 let cvReady = false;
 let savedMeasurements=[];
-try { const r=JSON.parse(localStorage.getItem('fish_measure_records_v3')||'[]'); if(Array.isArray(r)) savedMeasurements=r; } catch(e) {}
+try {const a=JSON.parse(localStorage.getItem('fish_measure_records_v3')||'[]'); if(Array.isArray(a)) savedMeasurements=a;} catch(e) {}
 let savingImage=false;
+let perspectiveMatrix=null;
+function projectPoint(p) {
+    if(!perspectiveMatrix) return {x:p.x,y:p.y};
+    const m=perspectiveMatrix, x=p.x,y=p.y;
+    const den=m[6]*x+m[7]*y+m[8];
+    if(Math.abs(den)<1e-9) return {x:p.x,y:p.y};
+    return {x:(m[0]*x+m[1]*y+m[2])/den,y:(m[3]*x+m[4]*y+m[5])/den};
+}
 
 function onOpenCvReady() {
     cvReady = true;
@@ -344,28 +352,26 @@ function isPointInArucoBounds(px, py) {
 
 function warpImageToScale() {
     if (!cvReady || !globalCorners[40] || !globalCorners[41] || !globalCorners[42] || !globalCorners[43]) {
+        perspectiveMatrix=null;
         isWarped = false;
         return;
     }
 
-    // 中心間距離506 x 187mmを基準。斜め撮影時は四角の対角線交点が投影中心。
-    function projectedCenter(c) {
+    // 506 x 187mm は各マーカー中心間の距離。斜め撮影時は対角線交点を中心とする。
+    function center(c) {
         const a=c.tl,b=c.br,d=c.tr,e=c.bl;
-        const ux=b.x-a.x, uy=b.y-a.y, vx=e.x-d.x, vy=e.y-d.y;
+        const ux=b.x-a.x,uy=b.y-a.y,vx=e.x-d.x,vy=e.y-d.y;
         const den=ux*vy-uy*vx;
-        if(Math.abs(den)<1e-6) return {x:c.x,y:c.y};
+        if(Math.abs(den)<1e-8) return {x:c.x,y:c.y};
         const t=((d.x-a.x)*vy-(d.y-a.y)*vx)/den;
         return {x:a.x+t*ux,y:a.y+t*uy};
     }
-    let tl=projectedCenter(globalCorners[40]), tr=projectedCenter(globalCorners[41]);
-    let br=projectedCenter(globalCorners[43]), bl=projectedCenter(globalCorners[42]);
-    const quad=[tl,tr,br,bl];
-    const area=Math.abs(quad.reduce((v,p,i)=>v+p.x*quad[(i+1)%4].y-quad[(i+1)%4].x*p.y,0))/2;
+    let tl=center(globalCorners[40]),tr=center(globalCorners[41]);
+    let br=center(globalCorners[43]),bl=center(globalCorners[42]);
+    const q=[tl,tr,br,bl];
     const cross=(a,b,c)=>(b.x-a.x)*(c.y-a.y)-(b.y-a.y)*(c.x-a.x);
-    const turns=quad.map((p,i)=>cross(p,quad[(i+1)%4],quad[(i+2)%4]));
-    if(area<100 || !(turns.every(v=>v>0)||turns.every(v=>v<0))) {
-        isWarped=false; arucoStatusText='警告: 四隅の配置を確認'; return;
-    }
+    const turns=q.map((p,i)=>cross(p,q[(i+1)%4],q[(i+2)%4]));
+    if(!(turns.every(v=>v>0)||turns.every(v=>v<0))) {isWarped=false;perspectiveMatrix=null;return;}
     
     let real_w_mm = 506.0;
     let real_h_mm = 187.0;
@@ -393,6 +399,8 @@ function warpImageToScale() {
         let M = cv.getPerspectiveTransform(srcCoords, dstCoords);
         let dstMat = new cv.Mat();
         
+        // ONNXは元画像を使い、検出した2点だけをこの射影行列で変換する。
+        perspectiveMatrix=Array.from(M.data64F || M.data32F);
         cv.warpPerspective(srcMat, dstMat, M, new cv.Size(tw, th));
         cv.imshow(warpedCanvas, dstMat);
         
@@ -405,6 +413,7 @@ function warpImageToScale() {
     } catch (e) {
         console.error("Warp error:", e);
         isWarped = false;
+        perspectiveMatrix=null;
     }
 }
 
@@ -461,7 +470,12 @@ function captureAndDetect() {
     setTimeout(async () => { 
         detectArUcoAndCalibrate(); 
         warpImageToScale();
-        let success = await asyncDetectONNX(); 
+        let success = await asyncDetectONNX();
+        if(success && isWarped && perspectiveMatrix) {
+            const p1=projectPoint(points.p1),p2=projectPoint(points.p2);
+            points.p1.x=p1.x;points.p1.y=p1.y;
+            points.p2.x=p2.x;points.p2.y=p2.y;
+        } 
         
         if (!success) {
             failCount++;
@@ -485,7 +499,7 @@ async function asyncDetectONNX() {
     }
 
     try {
-        const targetCanvas = isWarped ? warpedCanvas : lastCapturedFrame;
+        const targetCanvas = lastCapturedFrame; // ONNX推論は常に元画像
         const w = targetCanvas.width;
         const h = targetCanvas.height;
 
@@ -793,16 +807,29 @@ function render() {
         const forkPx = Math.hypot(points.p2.x - points.p1.x, points.p2.y - points.p1.y);
         const sizeCm = (forkPx * mmRatio / 10).toFixed(1);
         
-        // 補正画像内の右下。小さなスマホ画面でも必ず枠内に収める。
-        const imageW=baseW*scale, imageH=baseH*scale;
-        const fontSize=Math.max(11,Math.min(42,imageH*0.11));
+        // 補正済みは中心マーカーで囲まれた補正画像の内側に表示。
+        // 未補正で四隅が検出されていれば、その内側の位置を計算する。
+        const insideW=baseW*scale,insideH=baseH*scale;
+        const fontSize=Math.max(12,Math.min(42,insideH*0.10));
         ctx.font=`bold ${fontSize}px sans-serif`;
-        const boxW=Math.min(imageW-16,ctx.measureText(sizeCm+' cm').width+22);
-        const boxH=Math.min(imageH-16,fontSize+18);
-        const left=ox+imageW-boxW-8, top=oy+imageH-boxH-8;
-        ctx.fillStyle='white'; ctx.fillRect(left,top,boxW,boxH);
-        ctx.strokeStyle='red'; ctx.lineWidth=3; ctx.strokeRect(left,top,boxW,boxH);
-        ctx.fillStyle='black'; ctx.textAlign='center'; ctx.textBaseline='middle';
+        const boxW=Math.min(insideW*0.8,ctx.measureText(sizeCm+' cm').width+24);
+        const boxH=Math.min(insideH*0.35,fontSize+20);
+        let left=ox+insideW-boxW-12,top=oy+insideH-boxH-12;
+        if(isWarped) {
+            // 画像の右下から余裕を持たせ、マーカー中心領域の内側へ
+            left=ox+insideW-boxW- Math.max(12,insideW*0.04);
+            top=oy+insideH-boxH-Math.max(12,insideH*0.07);
+        } else if([40,41,42,43].every(id=>globalCorners[id])) {
+            const q=[globalCorners[40],globalCorners[41],globalCorners[43],globalCorners[42]];
+            const mid=q.reduce((a,p)=>({x:a.x+p.x/4,y:a.y+p.y/4}),{x:0,y:0});
+            left=ox+mid.x*scale-boxW/2;
+            top=oy+mid.y*scale-boxH/2;
+        }
+        left=Math.max(ox+6,Math.min(ox+insideW-boxW-6,left));
+        top=Math.max(oy+6,Math.min(oy+insideH-boxH-6,top));
+        ctx.fillStyle='white';ctx.fillRect(left,top,boxW,boxH);
+        ctx.strokeStyle='red';ctx.lineWidth=3;ctx.strokeRect(left,top,boxW,boxH);
+        ctx.fillStyle='black';ctx.textAlign='center';ctx.textBaseline='middle';
         ctx.fillText(sizeCm+' cm',left+boxW/2,top+boxH/2,boxW-8);
         ctx.textBaseline='alphabetic';
     }
@@ -851,44 +878,37 @@ function currentMeasurement() {
     const cm=Math.hypot(points.p2.x-points.p1.x,points.p2.y-points.p1.y)*mmRatio/10;
     return Number.isFinite(cm)?+cm.toFixed(1):null;
 }
-function recordMeasurement(filename) {
-    const cm=currentMeasurement(); if(cm===null) return false;
-    savedMeasurements.push({date:new Date().toLocaleString('ja-JP'),tank:tankId,no:currentNo,cm,
-        corrected:isWarped?'台形補正':'未補正',image:filename});
-    try { localStorage.setItem('fish_measure_records_v3',JSON.stringify(savedMeasurements)); } catch(e) { console.warn(e); }
-    return true;
-}
 function downloadBlob(blob,filename) {
     const url=URL.createObjectURL(blob);
-    const a=document.createElement('a'); a.href=url; a.download=filename;
-    document.body.appendChild(a); a.click(); a.remove();
+    const a=document.createElement('a');a.href=url;a.download=filename;
+    document.body.appendChild(a);a.click();a.remove();
     setTimeout(()=>URL.revokeObjectURL(url),60000);
 }
 async function finalizeAndSave() {
     if(savingImage||!isHolding) return;
-    if(currentMeasurement()===null) { alert('計測値を確認してください。'); return; }
+    const cm=currentMeasurement();
+    if(cm===null) {alert('計測値を確認してください。');return;}
     savingImage=true;
-    const btn=document.getElementById('btn-save'); btn.disabled=true;
+    const btn=document.getElementById('btn-save');btn.disabled=true;
     const filename=`水槽${tankId}_No${String(currentNo).padStart(3,'0')}.png`;
     try {
-        activePoint=null; render();
+        activePoint=null;render();
         const blob=await new Promise((resolve,reject)=>canvas.toBlob(b=>b?resolve(b):reject(new Error('画像変換失敗')),'image/png'));
-        // 共有シートを開かず、直接ファイルのダウンロードを試行。
         downloadBlob(blob,filename);
-        recordMeasurement(filename);
-        currentNo++; toggleHold(false);
-    } catch(e) { console.error(e); alert('画像出力に失敗しました。'); }
-    finally { savingImage=false; btn.disabled=false; }
+        savedMeasurements.push({date:new Date().toLocaleString('ja-JP'),tank:tankId,no:currentNo,cm,corrected:isWarped?'台形補正':'未補正',image:filename});
+        try{localStorage.setItem('fish_measure_records_v3',JSON.stringify(savedMeasurements));}catch(e){console.warn(e);}
+        currentNo++;toggleHold(false);
+    }catch(e){console.error(e);alert('画像保存に失敗しました。');}
+    finally{savingImage=false;btn.disabled=false;}
 }
-function csvCell(v) { return '"'+String(v??'').replace(/"/g,'""')+'"'; }
-function exportCSV() {
-    const rows=savedMeasurements.slice(), cm=currentMeasurement();
-    if(cm!==null && !rows.some(r=>r.tank==tankId && r.no==currentNo))
+function csvCell(v){return '"'+String(v??'').replace(/"/g,'""')+'"';}
+function exportCSV(){
+    const rows=savedMeasurements.slice(),cm=currentMeasurement();
+    if(cm!==null&&!rows.some(r=>r.tank==tankId&&r.no==currentNo))
         rows.push({date:new Date().toLocaleString('ja-JP'),tank:tankId,no:currentNo,cm,corrected:isWarped?'台形補正':'未補正',image:''});
-    if(!rows.length) { alert('計測データがありません。HOLDで測定してください。'); return; }
-    const data=[['測定日時','水槽番号','測定No','測定長(cm)','補正状態','画像ファイル名'],
-        ...rows.map(r=>[r.date,r.tank,r.no,r.cm,r.corrected,r.image])];
-    const csv='\uFEFF'+data.map(row=>row.map(csvCell).join(',')).join('\r\n');
+    if(!rows.length){alert('計測データがありません。HOLDで測定してください。');return;}
+    const data=[['測定日時','水槽番号','測定No','測定長(cm)','補正状態','画像ファイル名'],...rows.map(r=>[r.date,r.tank,r.no,r.cm,r.corrected,r.image])];
+    const csv='\uFEFF'+data.map(r=>r.map(csvCell).join(',')).join('\r\n');
     downloadBlob(new Blob([csv],{type:'text/csv;charset=utf-8'}),`魚体計測_${new Date().toISOString().slice(0,10)}.csv`);
 }
 
